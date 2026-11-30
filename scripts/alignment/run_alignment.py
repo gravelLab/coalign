@@ -49,7 +49,9 @@ def save_alignment_result_to_files(alignment_result: TreeAlignmentResults, graph
 def save_alignment_result_and_store_vertex_alignment(
         alignment_result: AlignmentResult,
         general_result: TreeAlignmentResults,
-        coalescent_tree: CoalescentTree, directory_path: str | Path):
+        coalescent_tree: CoalescentTree, directory_path: str | Path,
+        save_edge_alignments: bool | None = None,
+        save_edge_to_path_map: bool | None = None):
     assert alignment_result.clade_root is not None
     if isinstance(alignment_result, FailedClimbingAlignmentResult):
         general_result.clade_root_to_clade_results[alignment_result.clade_root] = (
@@ -75,11 +77,20 @@ def save_alignment_result_and_store_vertex_alignment(
         os.makedirs(result_dir_path, exist_ok=True)
         alignment_results_filename = f"alignment_{alignment_index}"
         result_filepath = result_dir_path / alignment_results_filename
-        alignment_result.save_to_file(filepath=result_filepath, tree=coalescent_tree)
+        alignment_result.save_to_file(filepath=result_filepath, tree=coalescent_tree,
+                                      save_edge_alignments=save_edge_alignments,
+                                      save_edge_to_path_map=save_edge_to_path_map)
 
 
-def get_store_and_save_vertex_alignment_callback(coalescent_tree: CoalescentTree, directory_path: str | Path) \
+def get_store_and_save_vertex_alignment_callback(coalescent_tree: CoalescentTree, directory_path: str | Path,
+                                                 save_edge_alignments: bool | None = None,
+                                                 save_edge_to_path_map: bool | None = None) \
         -> (TreeAlignmentResults, partial):
+    """
+    Returns the object collecting the alignment results and the callback that stores and saves every result.
+    The save options specify whether all the edge alignments and the edge-to-paths maps are written into the
+    alignment files (None means using the project-wide configuration).
+    """
     root_vertices = coalescent_tree.get_founders()
     clade_root_to_clade_results = {
         x: SuccessCladeAlignmentResults(
@@ -93,7 +104,9 @@ def get_store_and_save_vertex_alignment_callback(coalescent_tree: CoalescentTree
     return alignment_result, partial(save_alignment_result_and_store_vertex_alignment,
                                      coalescent_tree=coalescent_tree,
                                      directory_path=directory_path,
-                                     general_result=alignment_result
+                                     general_result=alignment_result,
+                                     save_edge_alignments=save_edge_alignments,
+                                     save_edge_to_path_map=save_edge_to_path_map
                                      )
 
 

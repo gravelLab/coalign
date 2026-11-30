@@ -64,8 +64,66 @@ def get_pedigree_simulation_probands_for_alignment_mode(vertices: Iterable[int],
             raise ValueError(f"Unknown alignment mode: {alignment_mode}")
 
 
-source_vertex_label = "s"
-target_vertex_label = "t"
+class _FlowNetwork:
+    """
+    The flow network used to verify a vertex alignment.
+
+    Every pedigree vertex v is represented by two igraph vertices: the vertex itself and its "access" vertex v'
+    connected by the edge v' -> v with capacity 1, so that every pedigree vertex can be used by at most one path.
+    A pedigree vertex u climbs to its parent v through the edge u -> v'.
+
+    igraph requires the vertex ids to be 0, 1, ..., n - 1, so the pedigree vertices (whose ploid ids can be
+    arbitrarily large) and their access vertices are assigned consecutive ids in the order in which they are added.
+    The ids 0 and 1 are reserved for the source and the target.
+    """
+
+    source_id = 0
+    target_id = 1
+
+    __slots__ = ("graph", "pedigree_vertex_to_id", "access_vertex_to_id", "id_to_pedigree_vertex")
+
+    def __init__(self):
+        self.graph: ig.Graph | None = None
+        self.pedigree_vertex_to_id: dict[int, int] = dict()
+        self.access_vertex_to_id: dict[int, int] = dict()
+        # Maps an igraph vertex id to the pedigree vertex. The source, the target and the access vertices are
+        # mapped to None
+        self.id_to_pedigree_vertex: list[int | None] = [None, None]
+
+    def get_vertex_id(self, pedigree_vertex: int) -> int:
+        """
+        Returns the igraph id of the pedigree vertex, adding the vertex if it is not present.
+        """
+        vertex_id = self.pedigree_vertex_to_id.get(pedigree_vertex)
+        if vertex_id is None:
+            vertex_id = len(self.id_to_pedigree_vertex)
+            self.pedigree_vertex_to_id[pedigree_vertex] = vertex_id
+            self.id_to_pedigree_vertex.append(pedigree_vertex)
+        return vertex_id
+
+    def get_access_vertex_id(self, pedigree_vertex: int) -> int:
+        """
+        Returns the igraph id of the pedigree vertex's access vertex, adding the access vertex if it is not present.
+        """
+        vertex_id = self.access_vertex_to_id.get(pedigree_vertex)
+        if vertex_id is None:
+            vertex_id = len(self.id_to_pedigree_vertex)
+            self.access_vertex_to_id[pedigree_vertex] = vertex_id
+            self.id_to_pedigree_vertex.append(None)
+        return vertex_id
+
+    def is_pedigree_vertex(self, vertex_id: int) -> bool:
+        return self.id_to_pedigree_vertex[vertex_id] is not None
+
+    def build_graph(self, edges: set[tuple[int, int]], edge_capacities: dict[tuple[int, int], int]):
+        """
+        Builds the igraph graph. The edges without a specified capacity get the capacity 1.
+        """
+        # Sorting makes the edge order (and, therefore, the order of the paths found by igraph) deterministic
+        sorted_edges = sorted(edges)
+        capacities = [edge_capacities.get(edge, 1) for edge in sorted_edges]
+        self.graph = ig.Graph(n=len(self.id_to_pedigree_vertex), edges=sorted_edges, directed=True,
+                              edge_attrs={"capacity": capacities})
 
 
 class EdgeAlignment(dict):
@@ -508,37 +566,35 @@ class GraphMatcher:
             super().__init__(iterable)
             self.cached_length = len(self) - 1
 
-    def _build_edge_to_path_map(self, alignment: dict, network_graph: igraph.Graph,
-                                igraph_id_to_original_id: dict[int, int]):
+    def _build_edge_to_path_map(self, alignment: dict, network: _FlowNetwork):
         edge_to_all_pedigree_paths = dict()
-        vertex_sequence = network_graph.vs
-        id_map = igraph_id_to_original_id.get
+        graph = network.graph
+        pedigree_vertex_to_id = network.pedigree_vertex_to_id
+        access_vertex_to_id = network.access_vertex_to_id
+        id_to_pedigree_vertex = network.id_to_pedigree_vertex
         for parent, child in self.coalescent_tree.edges:
             child_pedigree = alignment.get(child, None)
             parent_pedigree = alignment.get(parent, None)
             if child_pedigree is None or parent_pedigree is None:
                 continue
-            parent_pedigree_access_vertex = f"{parent_pedigree}'"
-            child_pedigree_id = vertex_sequence.find(name=str(child_pedigree)).index
-            parent_pedigree_access_vertex_id = vertex_sequence.find(name=parent_pedigree_access_vertex).index
-            simple_paths: list[list[int]] = network_graph.get_all_simple_paths(v=child_pedigree_id,
-                                                                               to=parent_pedigree_access_vertex_id,
-                                                                               mode=igraph.OUT)
+            # The paths go from the child's pedigree vertex to the access vertex of the parent's pedigree vertex,
+            # alternating between pedigree vertices and access vertices:
+            # [child, a_1', a_1, a_2', a_2, ..., parent']. Therefore, the pedigree vertices are at the even positions
+            simple_paths: list[list[int]] = graph.get_all_simple_paths(v=pedigree_vertex_to_id[child_pedigree],
+                                                                       to=access_vertex_to_id[parent_pedigree],
+                                                                       mode=igraph.OUT)
             remapped_paths = [
-                GraphMatcher.PathCachedLength([id_map(path[i]) for i in range(0, len(path), 2)])
+                GraphMatcher.PathCachedLength([id_to_pedigree_vertex[vertex_id] for vertex_id in path[::2]])
                 for path in simple_paths
             ]
             edge_to_all_pedigree_paths[(child, parent)] = remapped_paths
         return edge_to_all_pedigree_paths
 
     def _get_edge_alignments_for_vertex_alignment(self, potential_alignment: FullAlignmentResult,
-                                                  network_graph: igraph.Graph,
-                                                  igraph_id_to_original_id: dict[int, int],
+                                                  network: _FlowNetwork,
                                                   search_function) -> FullAlignmentResult:
         alignment = potential_alignment.vertex_alignment
-        edge_to_all_pedigree_paths = self._build_edge_to_path_map(alignment=alignment,
-                                                                  network_graph=network_graph,
-                                                                  igraph_id_to_original_id=igraph_id_to_original_id)
+        edge_to_all_pedigree_paths = self._build_edge_to_path_map(alignment=alignment, network=network)
         valid_edge_alignments: [EdgeAlignment] = search_function(edge_to_all_pedigree_paths)
         get_vertex = alignment.__getitem__
         # Update the paths
@@ -561,7 +617,7 @@ class GraphMatcher:
 
     def _verify_example_edge_alignment_from_flow(self, alignment: dict[int, int],
                                                  alignment_flow: Flow,
-                                                 igraph_id_to_original_id: dict[int, int]) \
+                                                 network: _FlowNetwork) \
             -> dict[(int, int), [int]] | None:
         """
         Creates an example edge alignment from the obtained flow
@@ -569,6 +625,7 @@ class GraphMatcher:
         Args:
             alignment: The vertex alignment
             alignment_flow: The corresponding maximum flow
+            network: The flow network for which the flow has been calculated
 
         Returns:
              The edge alignment if the flow produces a correct alignment or None otherwise
@@ -580,9 +637,8 @@ class GraphMatcher:
 
         def get_pedigree_path(descendant: int, ancestor: int):
             current_path = [descendant]
-            current_vertex = descendant
-            current_vertex_id = vertex_sequence.find(name=str(current_vertex)).index
-            ancestor_id = vertex_sequence.find(name=str(ancestor)).index
+            current_vertex_id = pedigree_vertex_to_id[descendant]
+            ancestor_id = pedigree_vertex_to_id[ancestor]
             while current_vertex_id != ancestor_id:
                 neighbours = graph.neighbors(vertex=current_vertex_id, mode="out")
                 neighbours = [x for x in neighbours if get_edge_flow(edge_child=current_vertex_id, edge_parent=x) > 0]
@@ -596,35 +652,36 @@ class GraphMatcher:
                 assert len(neighbours) == 1
                 # The vertex that we've reached is the access vertex of the next pedigree individual on the path
                 access_vertex_id = neighbours[0]
-                assert access_vertex_id not in igraph_id_to_original_id
+                assert not network.is_pedigree_vertex(access_vertex_id)
                 access_vertex_neighbors = graph.neighbors(vertex=access_vertex_id, mode="out")
                 assert 0 < len(access_vertex_neighbors) < 3
                 if len(access_vertex_neighbors) == 2:
                     assert target_id in access_vertex_neighbors
                     access_vertex_neighbors.remove(target_id)
                     # This can only occur with access vertices for coalescent vertex candidates
-                    assert igraph_id_to_original_id[access_vertex_neighbors[0]] in alignment.values()
+                    assert id_to_pedigree_vertex[access_vertex_neighbors[0]] in alignment.values()
                 next_vertex_id = access_vertex_neighbors[0]
-                next_vertex_name = igraph_id_to_original_id[next_vertex_id]
-                current_path.append(next_vertex_name)
+                next_vertex = id_to_pedigree_vertex[next_vertex_id]
+                current_path.append(next_vertex)
                 current_vertex_id = next_vertex_id
             return current_path
 
         graph: ig.Graph = alignment_flow.graph
-        vertex_sequence = graph.vs
-        target_id = vertex_sequence.find(name=target_vertex_label).index
+        target_id = network.target_id
+        pedigree_vertex_to_id = network.pedigree_vertex_to_id
+        id_to_pedigree_vertex = network.id_to_pedigree_vertex
         tree_non_leaf_levels = self.coalescent_tree.get_levels()[1:]
         edge_alignment = dict()
         for tree_level in tree_non_leaf_levels:
             for vertex in tree_level:
                 vertex_pedigree = alignment.get(vertex, None)
                 # If the vertex is not in the alignment (for example, it's a part of another clade, skip it)
-                if not vertex_pedigree:
+                if vertex_pedigree is None:
                     continue
                 vertex_children = self.coalescent_tree.get_children(vertex)
                 for child in vertex_children:
                     child_pedigree = alignment.get(child, None)
-                    if not child_pedigree:
+                    if child_pedigree is None:
                         continue
                     try:
                         pedigree_path = get_pedigree_path(descendant=child_pedigree, ancestor=vertex_pedigree)
@@ -633,16 +690,14 @@ class GraphMatcher:
                     edge_alignment[(child, vertex)] = pedigree_path
         return edge_alignment
 
-    def _get_edge_alignments(self, potential_alignment: FullAlignmentResult, network_graph: igraph.Graph,
-                             igraph_id_to_original_id: dict[int, int],
+    def _get_edge_alignments(self, potential_alignment: FullAlignmentResult, network: _FlowNetwork,
                              proband_number: int) -> FullAlignmentResult:
         """
         This function verifies whether the given potential vertex alignment is correct using maximum flow
         or finding multiple edge alignments, depending on the strategy specified in the constructor
 
         @param potential_alignment: A potential vertex alignment to be verified
-        @param network_graph: An igraph build for maximum flow verification
-        @param igraph_id_to_original_id: A mapping between the pedigree ploid IDs and the igraph IDs
+        @param network: The flow network built for the vertex alignment
         @param proband_number: The number of probands in the tree
 
         @return:    Returns FullAlignmentResult which contains the results of the verification
@@ -655,9 +710,10 @@ class GraphMatcher:
         """
         # Verify that the default value is False
         assert not potential_alignment.is_valid
+        network_graph = network.graph
         match self.alignment_edge_mode:
             case AlignmentEdgeMode.EXAMPLE_EDGE_ALIGNMENT:
-                maximum_flow = network_graph.maxflow(source=source_vertex_label, target=target_vertex_label,
+                maximum_flow = network_graph.maxflow(source=network.source_id, target=network.target_id,
                                                      capacity='capacity')
                 maximum_flow_value = maximum_flow.value
                 necessary_condition = maximum_flow_value == proband_number
@@ -669,7 +725,7 @@ class GraphMatcher:
                 edge_alignment = self._verify_example_edge_alignment_from_flow(
                     alignment=potential_alignment.vertex_alignment,
                     alignment_flow=maximum_flow,
-                    igraph_id_to_original_id=igraph_id_to_original_id
+                    network=network
                 )
                 if edge_alignment is not None:
                     potential_alignment.example_edge_alignment = edge_alignment
@@ -677,22 +733,20 @@ class GraphMatcher:
                     return potential_alignment
                 # Otherwise, we need to perform a search until we find a solution or run out of options
                 return self._get_edge_alignments_for_vertex_alignment(
-                    network_graph=network_graph,
                     potential_alignment=potential_alignment,
-                    igraph_id_to_original_id=igraph_id_to_original_id,
+                    network=network,
                     search_function=self._edge_alignment_search_sort_by_value_space
                 )
             case AlignmentEdgeMode.ALL_EDGE_ALIGNMENTS:
-                maximum_flow_value = network_graph.maxflow_value(source=source_vertex_label,
-                                                                 target=target_vertex_label,
+                maximum_flow_value = network_graph.maxflow_value(source=network.source_id,
+                                                                 target=network.target_id,
                                                                  capacity='capacity')
                 is_valid = maximum_flow_value == proband_number
                 if not is_valid:
                     return potential_alignment
                 return self._get_edge_alignments_for_vertex_alignment(
-                    network_graph=network_graph,
                     potential_alignment=potential_alignment,
-                    igraph_id_to_original_id=igraph_id_to_original_id,
+                    network=network,
                     search_function=self._edge_alignment_search_sort_by_value_space
                 )
 
@@ -713,96 +767,78 @@ class GraphMatcher:
                 clade_root=None
             )
         clade_root = None
-        network_graph = ig.Graph(directed=True)
-        vertices_to_add = set()
+        network = _FlowNetwork()
+        source_id = network.source_id
+        target_id = network.target_id
         edges_to_add = set()
         edge_capacities = dict()
-        vertices_to_add.update([source_vertex_label, target_vertex_label])
         proband_number = 0
         for tree_vertex in potential_alignment:
             tree_vertex_pedigree = potential_alignment[tree_vertex]
-            tree_vertex_pedigree_str = str(tree_vertex_pedigree)
-            tree_vertex_access_pedigree_str = f"{tree_vertex_pedigree_str}'"
-            vertices_to_add.add(tree_vertex_pedigree_str)
+            tree_vertex_pedigree_id = network.get_vertex_id(tree_vertex_pedigree)
+            tree_vertex_access_id = network.get_access_vertex_id(tree_vertex_pedigree)
             tree_vertex_parents = [x for x in self.coalescent_tree.get_parents(tree_vertex) if x in potential_alignment]
             # If the vertex is a proband, connect it to the source
             children = self.coalescent_tree.get_children(tree_vertex)
             if not children:
-                vertices_to_add.add(tree_vertex_access_pedigree_str)
-                edges_to_add.add((source_vertex_label, tree_vertex_access_pedigree_str))
-                edges_to_add.add((tree_vertex_access_pedigree_str, tree_vertex_pedigree_str))
+                edges_to_add.add((source_id, tree_vertex_access_id))
+                edges_to_add.add((tree_vertex_access_id, tree_vertex_pedigree_id))
                 proband_number += 1
                 if not tree_vertex_parents:
                     assert clade_root is None
                     clade_root = tree_vertex
-                    edges_to_add.add((tree_vertex_pedigree_str, target_vertex_label))
+                    edges_to_add.add((tree_vertex_pedigree_id, target_id))
                 continue
             if not tree_vertex_parents:
                 assert clade_root is None
                 clade_root = tree_vertex
-                edges_to_add.add((tree_vertex_pedigree_str, target_vertex_label))
+                edges_to_add.add((tree_vertex_pedigree_id, target_id))
             assert len(children) > 0
             children_pedigree = [potential_alignment[x] for x in children if potential_alignment.get(x) is not None]
             # The number of children present in the alignment
             children_number = len(children_pedigree)
-            vertices, edges = self._add_edges_to_mrca_from_descendants(
+            self._add_edges_to_mrca_from_descendants(
                 mrca=tree_vertex_pedigree,
-                mrca_str=tree_vertex_pedigree_str,
-                mrca_access_label=tree_vertex_access_pedigree_str,
-                descendant_vertices=children_pedigree
+                descendant_vertices=children_pedigree,
+                network=network,
+                edges_to_add=edges_to_add
             )
-            vertices_to_add.update(vertices)
-            edges_to_add.update(edges)
-            edge = tree_vertex_access_pedigree_str, target_vertex_label
+            edge = tree_vertex_access_id, target_id
             edges_to_add.add(edge)
             edge_capacities[edge] = children_number - 1
-        vertices_to_add = list(vertices_to_add)
-        network_graph.add_vertices(vertices_to_add)
-        # We could potentially avoid integer conversion by refactoring the graph building process and keeping
-        # the access vertices in a separate list, but we will skip it for simplicity
-        igraph_id_to_original_id = {}
-        for i, label in enumerate(vertices_to_add):
-            try:
-                igraph_id_to_original_id[i] = int(label)
-            except ValueError:
-                pass  # skip access vertices, s and t
-        edges = list(edges_to_add)
-        capacities = [edge_capacities.get(edge, 1) for edge in edges]
-        network_graph.add_edges(edges, attributes={"capacity": capacities})
         assert clade_root is not None
+        network.build_graph(edges=edges_to_add, edge_capacities=edge_capacities)
         alignment_result = FullAlignmentResult(
             vertex_alignment=potential_alignment,
             clade_root=clade_root,
             is_valid=False
         )
-        return self._get_edge_alignments(potential_alignment=alignment_result, network_graph=network_graph,
-                                         proband_number=proband_number,
-                                         igraph_id_to_original_id=igraph_id_to_original_id)
+        return self._get_edge_alignments(potential_alignment=alignment_result, network=network,
+                                         proband_number=proband_number)
 
-    def _add_edges_to_mrca_from_descendants(self, mrca: int, mrca_str: str, mrca_access_label: str,
-                                            descendant_vertices: [int]):
-        vertices_to_add = set()
-        edges_to_add = {(mrca_access_label, mrca_str)}
+    def _add_edges_to_mrca_from_descendants(self, mrca: int, descendant_vertices: [int], network: _FlowNetwork,
+                                            edges_to_add: set[tuple[int, int]]):
+        """
+        Adds the edges of all the pedigree paths from the descendant vertices to the mrca into the flow network.
+        """
+        get_vertex_id = network.get_vertex_id
+        get_access_vertex_id = network.get_access_vertex_id
+        edges_to_add.add((get_access_vertex_id(mrca), get_vertex_id(mrca)))
         for descendant in descendant_vertices:
+            descendant_ancestor_map = self.pedigree.vertex_to_ancestor_map[descendant]
             current_level_vertices = [mrca]
             while current_level_vertices:
                 next_level_vertices = set()
                 for vertex in current_level_vertices:
                     if vertex == descendant:
                         continue
-                    neighbors = self.pedigree.vertex_to_ancestor_map[descendant].get(vertex, ())
+                    neighbors = descendant_ancestor_map.get(vertex, ())
                     next_level_vertices.update(neighbors)
-                    vertex_str = str(vertex)
-                    vertex_access_label = f"{vertex_str}'"
-                    vertices_to_add.update((vertex_access_label, vertex_str))
-                    neighbors = [str(neighbor) for neighbor in neighbors]
-                    vertices_to_add.update(neighbors)
+                    vertex_access_id = get_access_vertex_id(vertex)
                     if vertex != mrca:
-                        edges_to_add.add((vertex_access_label, vertex_str))
-                    edges = [(neighbor, vertex_access_label) for neighbor in neighbors]
-                    edges_to_add.update(edges)
+                        edges_to_add.add((vertex_access_id, get_vertex_id(vertex)))
+                    edges_to_add.update((get_vertex_id(neighbor), vertex_access_id) for neighbor in neighbors)
                 current_level_vertices = next_level_vertices
-        return vertices_to_add, edges_to_add
 
     def _get_subtrees_from_children(self, focal_vertex: int, vertex_subtree_dict: {int: {int: SubtreeMatcher}}):
         """

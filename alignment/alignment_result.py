@@ -9,8 +9,8 @@ import numpy
 from lineagekit.core.CoalescentTree import CoalescentTree
 from lineagekit.core.PloidPedigree import PloidPedigree
 
-from alignment.configuration import section_separator, subsection_separator, save_edge_alignments, \
-    PosteriorProbabilitiesCalculationMode, save_edge_to_path_map
+from alignment import configuration
+from alignment.configuration import section_separator, subsection_separator, PosteriorProbabilitiesCalculationMode
 from alignment.potential_mrca_processed_graph import PotentialMrcaProcessedGraph
 from scripts.utility.alignment_utility import convert_ploid_id_to_individual
 from scripts.utility.basic_utility import round_down, float_not_greater, verify_and_cap_probability, prepend_to_file
@@ -180,12 +180,29 @@ class FullAlignmentResult(AlignmentResult):
     def __str__(self):
         return str(self.vertex_alignment)
 
-    def save_to_file(self, filepath: str | Path, tree: CoalescentTree):
+    def save_to_file(self, filepath: str | Path, tree: CoalescentTree, save_edge_alignments: bool | None = None,
+                     save_edge_to_path_map: bool | None = None):
+        """
+        Saves the alignment result to the file.
+
+        Args:
+            filepath: The path to the file.
+            tree: The coalescent tree.
+            save_edge_alignments: Whether all the edge alignments should be written. None means using the
+                project-wide configuration (configuration.save_edge_alignments).
+            save_edge_to_path_map: Whether the edge-to-paths map should be written. None means using the
+                project-wide configuration (configuration.save_edge_to_path_map).
+        """
+        if save_edge_alignments is None:
+            save_edge_alignments = configuration.save_edge_alignments
+        if save_edge_to_path_map is None:
+            save_edge_to_path_map = configuration.save_edge_to_path_map
         self.result_filepath = filepath
         # The text is streamed into the file instead of being built in memory first, as the edge alignments
         # of a single vertex alignment can produce many megabytes of text
         with open(filepath, "a", buffering=result_file_buffer_size) as file:
-            self._write_text(write=file.write, tree=tree)
+            self._write_text(write=file.write, tree=tree, save_edge_alignments=save_edge_alignments,
+                             save_edge_to_path_map=save_edge_to_path_map)
 
     @staticmethod
     def format_path(path_to_format):
@@ -205,8 +222,6 @@ class FullAlignmentResult(AlignmentResult):
     @staticmethod
     def _write_edge_alignments(write, alignment, edge_alignments, tree: CoalescentTree,
                                path_formatter: _PathFormatter):
-        if not save_edge_alignments:
-            return
         count = len(edge_alignments)
         write(subsection_separator)
         verb = "is" if count == 1 else "are"
@@ -291,8 +306,6 @@ class FullAlignmentResult(AlignmentResult):
                     formatted_path = path_formatter.format_vertices(path_to_print)
                     write(f"{path_padding}[{formatted_path}]\n")
 
-        if not save_edge_to_path_map:
-            return
         edge_to_path_map = self._build_edge_to_path_map(edge_alignments=edge_alignments)
         count = len(edge_alignments)
         # Identify whether the alignments are simply the Cartesian product of all the assignments for the edges
@@ -319,7 +332,7 @@ class FullAlignmentResult(AlignmentResult):
             formatted_vertices = path_formatter.format_vertices(unavoidable_vertices)
             write(f"{edge}: [{formatted_vertices}]\n")
 
-    def _write_text(self, write, tree: CoalescentTree):
+    def _write_text(self, write, tree: CoalescentTree, save_edge_alignments: bool, save_edge_to_path_map: bool):
         path_formatter = _PathFormatter()
         if self.posterior_probabilities is not None:
             # The posterior probabilities of the vertex alignments will be calculated once all the vertex
@@ -343,11 +356,13 @@ class FullAlignmentResult(AlignmentResult):
                 write("There are no edges in the clade. Therefore, there are 0 edge alignments\n")
                 return
             # Save the edge to path map
-            self._write_edge_to_path_map(write=write, edge_alignments=edge_alignments,
-                                         path_formatter=path_formatter)
+            if save_edge_to_path_map:
+                self._write_edge_to_path_map(write=write, edge_alignments=edge_alignments,
+                                             path_formatter=path_formatter)
             # Save edge alignments
-            self._write_edge_alignments(write=write, alignment=alignment, edge_alignments=edge_alignments,
-                                        tree=tree, path_formatter=path_formatter)
+            if save_edge_alignments:
+                self._write_edge_alignments(write=write, alignment=alignment, edge_alignments=edge_alignments,
+                                            tree=tree, path_formatter=path_formatter)
 
 
 def verify_probabilities_values(inclusion_probability_dictionary: dict[int, float]):

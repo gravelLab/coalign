@@ -28,6 +28,12 @@ from scripts.utility.basic_utility import *
 from scripts.utility.resource_monitoring import PeakMemoryMonitor
 
 log_directory = "log_dir"
+# The simulations never write all the edge alignments and the edge-to-paths maps into the alignment files,
+# regardless of the project-wide configuration, as this text can take many gigabytes for a single clade.
+# The edge alignments are still calculated (and used for the probabilities) whenever the edge alignment mode
+# requires it
+simulation_save_edge_alignments = False
+simulation_save_edge_to_path_map = False
 initial_alignment_dir_name = "initial_alignment"
 general_result_filename = "simulation_result.txt"
 detailed_result_filename = "detailed_simulation_result.txt"
@@ -424,7 +430,9 @@ class AlignmentTask(AbstractAlignmentTask):
         initial_mapping = get_initial_simulation_mapping_for_mode(coalescent_tree=coalescent_tree)
         if self.file_access.save_alignments:
             alignment_general_results, callback_function = get_store_and_save_vertex_alignment_callback(
-                directory_path=self.simulation_subdirectory_path, coalescent_tree=coalescent_tree
+                directory_path=self.simulation_subdirectory_path, coalescent_tree=coalescent_tree,
+                save_edge_alignments=simulation_save_edge_alignments,
+                save_edge_to_path_map=simulation_save_edge_to_path_map
             )
         else:
             alignment_general_results, callback_function = get_store_vertex_alignment_callback()
@@ -511,7 +519,9 @@ class MaximumAlignableSubcladeTask(AbstractAlignmentTask):
                 os.makedirs(tree_log_directory, exist_ok=True)
                 if self.file_access.save_alignments:
                     alignment_general_results, callback_function = get_store_and_save_vertex_alignment_callback(
-                        directory_path=tree_results_path, coalescent_tree=coalescent_tree
+                        directory_path=tree_results_path, coalescent_tree=coalescent_tree,
+                        save_edge_alignments=simulation_save_edge_alignments,
+                        save_edge_to_path_map=simulation_save_edge_to_path_map
                     )
                 else:
                     alignment_general_results, callback_function = get_store_vertex_alignment_callback()
@@ -563,7 +573,9 @@ def run_initial_alignment(coalescent_tree: CoalescentTree, initial_pedigree: Pot
         log_directory_path = None
     if save_alignments_to_files:
         alignment_general_results, callback_function = get_store_and_save_vertex_alignment_callback(
-            directory_path=result_filepath, coalescent_tree=coalescent_tree
+            directory_path=result_filepath, coalescent_tree=coalescent_tree,
+            save_edge_alignments=simulation_save_edge_alignments,
+            save_edge_to_path_map=simulation_save_edge_to_path_map
         )
     else:
         alignment_general_results, callback_function = get_store_vertex_alignment_callback()
