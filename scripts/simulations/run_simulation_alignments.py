@@ -1448,6 +1448,24 @@ class DummyExecutor:
         return fut
 
 
+def create_fresh_process_pool(max_workers: int | None) -> ProcessPoolExecutor:
+    """
+    Returns a process pool that runs every task in a new worker process.
+
+    A worker process does not return the memory freed by a finished alignment to the operating system, so when
+    workers are reused, the recorded peak memory of an alignment includes the memory left over by the alignments that
+    ran before it in the same worker (sometimes gigabytes). A new process for every alignment makes the recorded peak
+    memory a property of that alignment alone. The cost is starting a new Python process (and importing the modules)
+    for every alignment, which is not included in the recorded running time.
+    """
+    if sys.version_info >= (3, 11):
+        return ProcessPoolExecutor(max_workers=max_workers, max_tasks_per_child=1)
+    warnings.warn("Running every alignment in a new process requires Python 3.11 or newer. The worker processes "
+                  "will be reused, so the recorded peak memory of an alignment can include the memory left over by "
+                  "earlier alignments in the same worker.")
+    return ProcessPoolExecutor(max_workers=max_workers)
+
+
 def run_tree_pedigree_subdirectories_results(proband_number_to_results: dict,
                                              simulation_directory_path: str | Path,
                                              run_parallel: bool = True,
@@ -1468,7 +1486,10 @@ def run_tree_pedigree_subdirectories_results(proband_number_to_results: dict,
             print("Running in parallel")
         else:
             print("Running sequentially")
-        executor = ProcessPoolExecutor(max_workers=max_workers) if run_parallel else DummyExecutor()
+        # In the parallel mode, every alignment runs in a new process, so that its recorded peak memory doesn't
+        # include the memory left over by earlier alignments. The sequential mode runs everything in this process
+        # (useful for profiling), so its recorded memory can include such leftovers
+        executor = create_fresh_process_pool(max_workers) if run_parallel else DummyExecutor()
         with executor:
             futures = []
             # Prepare the alignment tasks
